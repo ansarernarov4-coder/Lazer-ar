@@ -1,5 +1,19 @@
 const express=require('express'),app=express(),http=require('http').createServer(app),io=require('socket.io')(http);
-app.get('/',(q,res)=>res.sendFile(__dirname+'/index.html'));
+const zlib=require('zlib'),fs=require('fs');
+function icon(n){
+  const raw=Buffer.alloc((n*3+1)*n);
+  for(let y=0;y<n;y++)for(let x=0;x<n;x++){const d=Math.hypot(x-n/2,y-n/2)/n,cross=(Math.abs(x-n/2)<n/40||Math.abs(y-n/2)<n/40)&&d<.42;
+    raw.set(d<.07?[255,79,163]:cross||(d>.26&&d<.32)?[62,230,255]:[20,17,43],y*(n*3+1)+1+x*3)}
+  const crc=b=>{let c=-1;for(const v of b){c^=v;for(let k=0;k<8;k++)c=c>>>1^(0xedb88320&-(c&1))}return(c^-1)>>>0};
+  const chunk=(t,d)=>{const b=Buffer.concat([Buffer.from(t),d]),l=Buffer.alloc(4),c=Buffer.alloc(4);l.writeUInt32BE(d.length);c.writeUInt32BE(crc(b));return Buffer.concat([l,b,c])};
+  const h=Buffer.alloc(13);h.writeUInt32BE(n,0);h.writeUInt32BE(n,4);h[8]=8;h[9]=2;
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',h),chunk('IDAT',zlib.deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
+}
+for(const n of [192,512]){const png=icon(n);app.get(`/icon-${n}.png`,(q,res)=>res.type('png').send(png))}
+app.get('/manifest.json',(q,res)=>res.json({name:'Лазерный бой AR',short_name:'Лазер AR',start_url:'/',display:'standalone',orientation:'portrait',background_color:'#14112b',theme_color:'#14112b',
+  icons:[192,512].map(n=>({src:`/icon-${n}.png`,sizes:`${n}x${n}`,type:'image/png'}))}));
+app.get('/.well-known/assetlinks.json',(q,res)=>res.sendFile(__dirname+'/assetlinks.json'));
+app.get('/',(q,res)=>res.send(fs.readFileSync(__dirname+'/index.html','utf8').replace('<title>','<link rel="manifest" href="/manifest.json"><title>')));
 const rooms={};
 const MODES={duel:[2,2],ffa:[2,8],team:[4,4],bomb:[3,3]};
 const send=r=>io.to(r.code).emit('state',{code:r.code,host:r.host,mode:r.mode,phase:r.phase,result:r.result,
