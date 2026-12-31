@@ -1,0 +1,143 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no"><title>Лазерный бой AR</title>
+<link href="https://fonts.googleapis.com/css2?family=Russo+One&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0}body{background:#14112b;color:#fff;font:16px system-ui;overflow:hidden;user-select:none;-webkit-user-select:none}
+h1,h2,button,#code{font-family:'Russo One',sans-serif;font-weight:400}
+video,canvas#fx{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+.panel{position:fixed;inset:0;overflow:auto;padding:max(24px,env(safe-area-inset-top)) 20px 40px;background:#14112b}
+input,button{width:100%;padding:14px;margin-top:10px;border-radius:6px;border:2px solid #3ee6ff;background:transparent;color:#fff;font-size:17px}
+button{background:#3ee6ff;color:#14112b;border:0}button.alt{background:#2b2653;color:#fff}button.on{background:#ffd84d}
+#code{font-size:64px;color:#ffd84d;letter-spacing:8px}.row{display:flex;gap:8px}.p{display:flex;align-items:center;gap:8px;border-bottom:1px solid #2b2653;padding:8px 0}.p span{flex:1}.p button{width:auto;margin:0;padding:10px}
+#hud{position:fixed;inset:0;pointer-events:none}#hud button{pointer-events:auto}
+#top,#bottom{position:absolute;left:12px;right:12px;text-align:center;text-shadow:0 1px 4px #000}
+#top{top:max(12px,env(safe-area-inset-top))}#bottom{bottom:max(16px,env(safe-area-inset-bottom))}
+#gun{position:absolute;right:0;bottom:90px;width:45%;transition:transform .08s}#gun.kick{transform:translate(8px,18px) rotate(6deg)}
+[hidden]{display:none!important}
+</style></head><body>
+<video id="v" playsinline muted></video><canvas id="fx"></canvas>
+<div id="menu" class="panel"><h1>Лазерный бой AR</h1><p>Играйте только с теми, кто согласен, на свободной площадке.</p>
+<input id="name" placeholder="Твоё имя" maxlength="14"><button id="create">Создать лобби</button>
+<input id="join" placeholder="Код из 4 цифр" inputmode="numeric" maxlength="4"><button id="enter" class="alt">Подключиться по коду</button></div>
+<div id="lobby" class="panel" hidden></div>
+<div id="hud" hidden><div id="top"></div>
+<svg id="gun" viewBox="0 0 200 140"><path d="M10 30h130l40 14v30h-40l20 60h-45l-18-60H60L45 62H10z" fill="#2b2653" stroke="#3ee6ff" stroke-width="4"/><path d="M20 40h115v10H20z" fill="#ff4fa3"/></svg>
+<div id="bottom"></div></div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@4.22.0/dist/tf-core.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter@4.22.0/dist/tf-converter.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@4.22.0/dist/tf-backend-webgl.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.3/dist/pose-detection.min.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $=id=>document.getElementById(id),s=io(),v=$('v'),fx=$('fx'),g=fx.getContext('2d'),off=document.createElement('canvas'),og=off.getContext('2d',{willReadFrequently:true});
+const VIEWS=['спереди','правым боком','спиной','левым боком'],COL=['#3ee6ff','#ff4fa3','#ffd84d','#7dff8a','#b08cff','#ff914d','#fff','#5f8bff'];
+let st,id,det,scan=null,poses=[],target=null,ammo=8,audio;
+const esc=t=>t.replace(/[&<>"]/g,c=>`&#${c.charCodeAt(0)};`),me=()=>st.players.find(p=>p.id===id);
+function beep(f,d=.1){if(!audio)return;const o=audio.createOscillator(),a=audio.createGain();o.type='square';o.frequency.value=f;a.gain.value=.08;o.connect(a);a.connect(audio.destination);o.start();o.stop(audio.currentTime+d)}
+async function init(){
+  audio=audio||new AudioContext();if(det)return;
+  v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:640,height:480}});await v.play();
+  await tf.setBackend('webgl');await tf.ready();
+  det=await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet,{modelType:poseDetection.movenet.modelType.MULTIPOSE_LIGHTNING});
+  loop();
+}
+async function go(join){
+  try{await init()}catch(e){return alert('Не удалось включить камеру или загрузить модель. Нужен HTTPS и разрешение на камеру.')}
+  const cb=r=>{if(r.error)return alert(r.error);id=r.id;$('menu').hidden=true;draw()};
+  join?s.emit('join',$('join').value,$('name').value,cb):s.emit('create',$('name').value,cb);
+}
+$('create').onclick=()=>go();$('enter').onclick=()=>go(true);
+// цветовой отпечаток: 16 цветных + 4 серых корзины
+function hist(x,y,w,h){
+  const a=new Array(20).fill(0);
+  x=Math.max(0,x|0);y=Math.max(0,y|0);w=Math.min(off.width-x,w|0);h=Math.min(off.height-y,h|0);
+  if(w<2||h<2)return null;
+  const d=og.getImageData(x,y,w,h).data;let n=0;
+  for(let i=0;i<d.length;i+=8){
+    const r=d[i],gr=d[i+1],b=d[i+2],max=Math.max(r,gr,b),c=max-Math.min(r,gr,b);
+    if(max<50||c/max<.22)a[16+Math.min(3,max/64|0)]++;
+    else{let H=max===r?(gr-b)/c:max===gr?2+(b-r)/c:4+(r-gr)/c;H=(H+6)%6;a[(H/6*8|0)*2+(c/max>.6?1:0)]++}
+    n++;
+  }
+  return a.map(q=>q/n);
+}
+const sim=(a,b)=>a.reduce((q,x,i)=>q+Math.min(x,b[i]),0);
+const box=k=>{const xs=k.map(p=>p.x),ys=k.map(p=>p.y),x=Math.min(...xs),y=Math.min(...ys);return[x,y,Math.max(...xs)-x,Math.max(...ys)-y]};
+const ok=(k,ids)=>ids.every(i=>k[i].score>.3);
+function signature(k){
+  if(!ok(k,[5,6,11,12]))return null;
+  const t=hist(...box([5,6,11,12].map(i=>k[i]))),low=[11,12,13,14,15,16].filter(i=>k[i].score>.3);
+  const l=low.length>3?hist(...box(low.map(i=>k[i]))):null;
+  return t&&{t,l};
+}
+function identify(sg){
+  const res=st.players.filter(p=>p.sig&&p.id!==id).map(p=>({p,q:Math.max(...p.sig.map(x=>sg.l?(sim(sg.t,x.t)*.6+sim(sg.l,x.l)*.4):sim(sg.t,x.t)))})).sort((a,b)=>b.q-a.q);
+  return res[0]&&res[0].q>.55&&(!res[1]||res[0].q-res[1].q>.07)?res[0].p:null;
+}
+async function loop(){
+  if(v.videoWidth){
+    off.width=v.videoWidth;off.height=v.videoHeight;og.drawImage(v,0,0);
+    poses=await det.estimatePoses(off);
+    const W=fx.width=innerWidth,H=fx.height=innerHeight,m=Math.max(W/off.width,H/off.height),dx=(W-off.width*m)/2,dy=(H-off.height*m)/2;
+    const X=x=>x*m+dx,Y=y=>y*m+dy;target=null;
+    for(const p of poses){
+      const k=p.keypoints;if(!ok(k,[5,6]))continue;
+      const sg=signature(k),who=st&&st.phase==='play'&&sg?identify(sg):null;
+      const color=who?COL[who.team]:'#fff';g.strokeStyle=g.fillStyle=color;g.lineWidth=4;g.shadowColor=color;g.shadowBlur=12;
+      for(const [a,b] of [[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]])
+        if(ok(k,[a,b])){g.beginPath();g.moveTo(X(k[a].x),Y(k[a].y));g.lineTo(X(k[b].x),Y(k[b].y));g.stroke()}
+      const [x,y,w,h]=box(k.filter(q=>q.score>.3));
+      if(who){g.font='18px Russo One';g.fillText(`${who.name} ${who.hp}`,X(x),Y(y)-30);
+        if(X(x)-15<W/2&&X(x+w)+15>W/2&&Y(y)-30<H/2&&Y(y+h)>H/2)target=who}
+    }
+    if(st&&st.phase==='play'){g.strokeStyle=target&&target.team!==me().team?'#ff4fa3':'#fff';g.shadowBlur=0;g.beginPath();g.arc(W/2,H/2,18,0,7);g.moveTo(W/2-28,H/2);g.lineTo(W/2+28,H/2);g.moveTo(W/2,H/2-28);g.lineTo(W/2,H/2+28);g.stroke()}
+    if(scan)scanStep();
+  }
+  requestAnimationFrame(loop);
+}
+function startScan(pid){scan={id:pid,view:0,n:0,sum:null,views:[],wait:Date.now()+3000};draw()}
+function scanStep(){
+  // берём самого крупного человека в кадре
+  const p=poses.slice().sort((a,b)=>(b.box?b.box.height:0)-(a.box?a.box.height:0))[0],k=p&&p.keypoints;
+  const parts=k?[[5,6],[11,12],[13,14],[15,16]].map(i=>ok(k,i)):[0,0,0,0],full=parts.filter(Boolean).length*25,wait=Math.ceil((scan.wait-Date.now())/1000);
+  if(full===100&&wait<=0){const sg=signature(k);if(sg&&sg.l){
+    scan.sum=scan.sum||{t:sg.t.map(_=>0),l:sg.t.map(_=>0)};
+    sg.t.forEach((q,i)=>{scan.sum.t[i]+=q/15;scan.sum.l[i]+=sg.l[i]/15});
+    if(++scan.n===15){scan.views.push(scan.sum);scan.view++;scan.n=0;scan.sum=null;scan.wait=Date.now()+3000;beep(900)
+      if(scan.view===4){s.emit('scan',scan.id,scan.views);scan=null;return draw()}}
+  }}
+  const total=Math.round((scan.view*15+scan.n)/60*100);
+  $('top').innerHTML=`<h2>Отсканировано ${total}%</h2><progress max="100" value="${total}" style="width:100%"></progress><p>Встань ${VIEWS[scan.view]} (${scan.view+1} из 4)${wait>0?`, старт через ${wait}`:''}</p><p>В кадре в полный рост: ${full}%</p><p>${['плечи','таз','колени','стопы'].map((n,i)=>(parts[i]?'✅':'⬜')+n).join(' ')}</p>`;
+}
+let hold;
+function draw(){
+  if(!st)return;const play=st.phase==='play';
+  $('lobby').hidden=play||!!scan;$('hud').hidden=!play&&!scan;$('gun').style.display=play?'':'none';
+  if(scan){$('bottom').innerHTML='<button id="cancel">Отменить скан</button>';$('cancel').onclick=()=>{scan=null;draw()};return}
+  if(!play){
+    const host=st.host===id,names={duel:'1 на 1',ffa:'Каждый за себя',team:'2 на 2',bomb:'Бомба 2 на 1'};
+    $('lobby').innerHTML=`<h2>${esc(st.result||'Лобби')}</h2><div id="code">${st.code}</div>`
+      +Object.entries(names).map(([m,n])=>`<button data-m="${m}" class="${st.mode===m?'on':'alt'}" ${host?'':'disabled'}>${n}</button>`).join('')
+      +st.players.map((p,i)=>`<div class="p"><span>${esc(p.name)}${st.mode==='team'?`, команда ${i%2+1}`:st.mode==='bomb'?(i<2?', атака':', защита'):''}<br><small>${p.sig?'отсканирован 100%':'не отсканирован'}</small></span>${p.id!==id?`<button data-scan="${p.id}">Сканировать</button>`:''}</div>`).join('')
+      +(host?'<button class="alt" id="mix">Поменять составы</button><button id="start">Начать бой</button>':'<p>Ждём, пока хост начнёт.</p>');
+    $('lobby').querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>s.emit('mode',b.dataset.m));
+    $('lobby').querySelectorAll('[data-scan]').forEach(b=>b.onclick=()=>startScan(b.dataset.scan));
+    if(host){$('mix').onclick=()=>s.emit('shuffle');$('start').onclick=()=>s.emit('start',alert)}
+    return;
+  }
+  const p=me(),canB=st.mode==='bomb'&&p.hp>0&&(p.team===0?!st.bomb:!!st.bomb);
+  $('top').innerHTML=`<h2>${p.hp>0?'❤ '+p.hp:'Ты выбыл'}</h2>${st.bomb?`<h2 style="color:#ff4fa3">Бомба: ${st.bomb.left} с</h2>`:''}`;
+  if($('fire')&&$('bomb').hidden===!canB){$('fire').textContent=`Огонь ${ammo}/8`;return}
+  $('bottom').innerHTML=`<button id="bomb" class="on" ${canB?'':'hidden'}>Держи: ${p.team===0?'заложить':'обезвредить'}</button><div class="row"><button id="fire">Огонь ${ammo}/8</button><button id="reload" class="alt">Перезарядка</button></div>`;
+  $('fire').onpointerdown=()=>{if(me().hp<=0||!ammo)return beep(100);ammo--;beep(600,.08);$('gun').classList.add('kick');setTimeout(()=>$('gun').classList.remove('kick'),90);if(target)s.emit('shoot',target.id);$('fire').textContent=`Огонь ${ammo}/8`};
+  $('reload').onclick=()=>setTimeout(()=>{ammo=8;beep(300);if($('fire'))$('fire').textContent='Огонь 8/8'},1500);
+  const b=$('bomb'),stop=()=>clearTimeout(hold);
+  b.onpointerdown=()=>{beep(440);hold=setTimeout(()=>{const scene=hist(0,0,off.width,off.height);
+    if(me().team===0)s.emit('plant',scene);else if(st.bomb&&sim(scene,st.bomb.scene)>.6)s.emit('defuse');else alert('Наведи камеру на место бомбы')},me().team===0?4000:6000)};
+  b.onpointerup=b.onpointerleave=b.onpointercancel=stop;
+}
+s.on('state',x=>{if(x.phase==='play'&&st&&st.phase!=='play'){ammo=8;scan=null;$('bottom').innerHTML=''}st=x;draw()});
+s.on('hit',()=>{beep(150,.3);navigator.vibrate&&navigator.vibrate(200)});
+s.on('confirm',()=>beep(1200));
+s.on('disconnect',()=>{alert('Связь с сервером потеряна');location.reload()});
+setInterval(()=>{if(st&&st.bomb&&st.bomb.left>0){st.bomb.left--;draw()}},1000);
+</script></body></html>
